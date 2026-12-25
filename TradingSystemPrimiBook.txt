@@ -1,0 +1,479 @@
+// =====================
+// INIT
+// =====================
+
+if (SystemContext.IsFirst)
+{
+    Log("INIT: avvio strategia");
+
+    Tick = Tick / 100;
+    Log("Tick reale = " + Tick);1
+
+    LimitBidAsk = LimitBidAsk / 100;
+    Log("LimitBidAsk = " + LimitBidAsk);
+
+    UserContext.BidPrice = new Array();
+    UserContext.AskPrice = new Array();
+    UserContext.BidQty = new Array();   // Cache per quantità Bid
+    UserContext.AskQty = new Array();   // Cache per quantità Ask
+
+    UserContext.MyOrderId     = "" + nOrdine;
+    
+    UserContext.RealPrice     = 0.0;
+    UserContext.RequestedPrice = 0.0;
+    UserContext.LastCheckedPrice = 0.0; 
+    
+    UserContext.MyOrderQty    = 0;
+    UserContext.MySide        = "";
+    UserContext.RealRemainQty = 0;
+    UserContext.MyStatus      = "";
+
+    UserContext.Modifying     = false;
+    UserContext.ModReason     = "";
+
+    UserContext.ModRetries    = 0;
+    UserContext.ModifySecondCount = 0;
+
+    UserContext.Ordine = {
+        OrderCode:      "",
+        PriceLimit:     0.0,
+        Quantity:       0,
+        RemainQuantity: 0,
+        OperationType:  "",
+        Status:         ""
+    };
+}
+
+var TIMEOUT_MODIFY_SECONDS = 3;
+var MAX_MODIFY_RETRIES     = 2;
+
+UserContext.MyOrderId = "" + nOrdine;
+
+
+// =====================
+// ORDER STATUS (Fonte di Verità)
+// =====================
+
+if (SystemContext.EventType == TSEventType.OrderStatus)
+{
+    var o = SystemContext.Order;
+
+    if ("" + o.OrderCode != "" + nOrdine) return;
+
+    UserContext.Ordine = {
+        OrderCode:      "" + o.OrderCode,
+        PriceLimit:     o.PriceLimit,
+        Quantity:       o.Quantity,
+        RemainQuantity: o.RemainQuantity,
+        OperationType:  o.OperationType,
+        Status:         o.Status
+    };
+
+    UserContext.RealPrice = o.PriceLimit;
+    UserContext.MyOrderQty = o.Quantity;
+    UserContext.MySide = o.OperationType;
+    UserContext.RealRemainQty = o.RemainQuantity;
+    UserContext.MyStatus = o.Status;
+
+    var myPriceChanged = (Math.abs(UserContext.RealPrice - UserContext.LastCheckedPrice) > 0.00001);
+    UserContext.LastCheckedPrice = UserContext.RealPrice;
+
+    // Innesco su modifica esterna o inaspettata
+    if (myPriceChanged && !UserContext.Modifying && IsOrderActive()) {
+        Log("ORDER STATUS: rilevato cambio prezzo reale a " + UserContext.RealPrice + ". Forzo valutazione.");
+        ValutaPosizioneAttuale();
+    }
+
+    if (UserContext.Modifying)
+    {
+        if (Math.abs(UserContext.RealPrice - UserContext.RequestedPrice) < 0.00001)
+        {
+            Log("MOD CONFERMATA: Exchange allineato a " + UserContext.RealPrice);
+            UserContext.Modifying = false;
+            UserContext.ModRetries = 0;
+            UserContext.ModifySecondCount = 0;
+            UserContext.ModReason = "";
+        }
+        else
+        {
+            Log("MOD IN ATTESA: Exchange a " + UserContext.RealPrice + ", richiesto " + UserContext.RequestedPrice);
+        }
+    }
+}
+
+
+// =====================
+// TIME HANDLER (Timeout)
+// =====================
+
+if (SystemContext.EventType == TSEventType.Time)
+{
+    if (UserContext.Modifying)
+    {
+        UserContext.ModifySecondCount++;
+
+        if (UserContext.ModifySecondCount >= TIMEOUT_MODIFY_SECONDS)
+        {
+            Log("TIMEOUT MOD: nessun OrderStatus dopo " + TIMEOUT_MODIFY_SECONDS + " secondi");
+
+            if (UserContext.ModRetries < MAX_MODIFY_RETRIES)
+            {
+                Log("TIMEOUT: ritento modifica (retry " + (UserContext.ModRetries + 1) + ")");
+                UserContext.Modifying = false;
+                ValutaPosizioneAttuale();
+            }
+            else
+            {
+                Log("TIMEOUT: superato numero massimo retry → reset Modifying");
+                UserContext.Modifying = false;
+                UserContext.ModRetries = 0;
+                UserContext.ModReason = "";
+            }
+        }
+    }
+}
+
+
+// =====================
+// BOOK HANDLER
+// =====================
+
+if (SystemContext.EventType == TSEventType.Book)
+{
+    if (SystemContext.Instrument.StockCode != stock.StockCode) return;
+
+    var bookChanged = BookIsChanged();
+    var myPriceChanged = (Math.abs(UserContext.RealPrice - UserContext.LastCheckedPrice) > 0.00001);
+    
+    if (!bookChanged && !myPriceChanged) return;
+    
+    UserContext.LastCheckedPrice = UserContext.RealPrice;
+
+    if (UserContext.Modifying) return;
+
+    ValutaPosizioneAttuale();
+}
+
+
+// =====================
+// MOTORE DECISIONALE
+// =====================
+
+function ValutaPosizioneAttuale() {
+    if (!IsOrderActive()) return;
+
+    var mySide = UserContext.MySide;
+    var myRealPrice = UserContext.RealPrice;
+
+    if (mySide == "Buy" && Book(ps).Bid.Price(0) == 0) return;
+    if (mySide == "Sell" && Book(ps).Ask.Price(0) == 0) return;
+
+    var targetPrice = CalcolaTargetPrezzo(mySide, myRealPrice);
+    if (targetPrice === null) return;
+
+    if (Math.abs(UserContext.RealPrice - targetPrice) > 0.00001) {
+        Log("Target (" + targetPrice + ") diverso da prezzo reale (" + UserContext.RealPrice + "). Modifico.");
+        ModificaOrdine(targetPrice);
+    }
+}
+
+function CalcolaTargetPrezzo(side, realPrice)
+{
+    var pos = GetPosition(side, realPrice);
+    if (pos == -1) return null;
+
+    var sizeAhead = GetSizeAhead(side, pos);
+
+    if (sizeAhead < MaxSizeAhead)
+    {
+        UserContext.ModReason = "Maintain"; // Imposta il motivo
+        if (side == "Buy") return GetMaintainPriceBuy(pos);
+        else return GetMaintainPriceSell(pos);
+    }
+
+    UserContext.ModReason = "Climb"; // Imposta il motivo
+    if (side == "Buy") return GetClimbPriceBuy(pos);
+    else return GetClimbPriceSell(pos);
+}
+
+
+// =====================
+// FUNZIONI SUPPORTO
+// =====================
+
+function BookIsChanged()
+{
+    var changed = false;
+    var maxLevels = Book(ps).NumLevels;
+
+    for (var i = 0; i < maxLevels; i++)
+    {
+        if (Math.abs(UserContext.BidPrice[i] - Book(ps).Bid.Price(i)) > 0.00001) {
+            UserContext.BidPrice[i] = Book(ps).Bid.Price(i);
+            changed = true;
+        }
+        if (Math.abs(UserContext.AskPrice[i] - Book(ps).Ask.Price(i)) > 0.00001) {
+            UserContext.AskPrice[i] = Book(ps).Ask.Price(i);
+            changed = true;
+        }
+        if (UserContext.BidQty[i] != Book(ps).Bid.Quantity(i)) {
+            UserContext.BidQty[i] = Book(ps).Bid.Quantity(i);
+            changed = true;
+        }
+        if (UserContext.AskQty[i] != Book(ps).Ask.Quantity(i)) {
+            UserContext.AskQty[i] = Book(ps).Ask.Quantity(i);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+function GetPosition(side, price)
+{
+    var maxLevels = Book(ps).NumLevels;
+    for (var i = 0; i < maxLevels; i++)
+    {
+        if (side == "Buy" && Math.abs(Book(ps).Bid.Price(i) - price) < 0.00001) return i;
+        if (side == "Sell" && Math.abs(Book(ps).Ask.Price(i) - price) < 0.00001) return i;
+    }
+    return -1;
+}
+
+function GetSizeAhead(side, pos)
+{
+    var size = 0;
+    var maxLevels = Book(ps).NumLevels;
+
+    for (var i = 0; i <= pos; i++)
+    {
+        var qty = (side == "Buy" ? Book(ps).Bid.Quantity(i) : Book(ps).Ask.Quantity(i));
+        if (qty <= 0) continue;
+
+        if (i == pos) {
+            qty -= UserContext.Ordine.RemainQuantity;
+            if (qty <= 0) continue;
+        }
+
+        var price = (side == "Buy" ? Book(ps).Bid.Price(i) : Book(ps).Ask.Price(i));
+        if (price == 0) continue;
+
+        var newPrice = (side == "Buy" ? price + Tick : price - Tick);
+        if (side == "Buy" && newPrice > LimitBidAsk) continue;
+        if (side == "Sell" && newPrice < LimitBidAsk) continue;
+
+        size += qty;
+    }
+    return size;
+}
+
+
+// =====================
+// MAINTAIN ONE TICK
+// =====================
+
+function GetMaintainPriceBuy(pos)
+{
+    var eff = GetEffectiveBidLevelsWithinLimit(pos);
+    if (eff.length < 1) return null;
+
+    var firstReal  = eff[0];
+    var secondReal = (eff.length > 1 ? eff[1] : null);
+    var desiredPrice = firstReal + Tick;
+
+    if (secondReal !== null && Math.abs(desiredPrice - secondReal) < 0.00001) desiredPrice += Tick;
+
+    var bestAsk = Book(ps).Ask.Price(0);
+    if (bestAsk > 0 && desiredPrice >= bestAsk) return null; // Anti-crossing
+
+    return desiredPrice;
+}
+
+function GetMaintainPriceSell(pos)
+{
+    var eff = GetEffectiveAskLevelsWithinLimit(pos);
+    if (eff.length < 1) return null;
+
+    var firstReal  = eff[0];
+    var secondReal = (eff.length > 1 ? eff[1] : null);
+    var desiredPrice = firstReal - Tick;
+
+    if (secondReal !== null && Math.abs(desiredPrice - secondReal) < 0.00001) desiredPrice -= Tick;
+
+    var bestBid = Book(ps).Bid.Price(0);
+    if (bestBid > 0 && desiredPrice <= bestBid) return null; // Anti-crossing
+
+    return desiredPrice;
+}
+
+
+// =====================
+// HELPERS LIVELLI REALI
+// =====================
+
+function GetEffectiveBidLevelsWithinLimit(pos)
+{
+    var cumulative = 0;
+    var effective = [];
+    var maxLevels = Book(ps).NumLevels;
+
+    for (var i = 0; i < maxLevels; i++)
+    {
+        var qty = Book(ps).Bid.Quantity(i);
+        if (qty <= 0) continue;
+
+        var basePrice = Book(ps).Bid.Price(i);
+        if (basePrice == 0) continue;
+
+        var newPrice = basePrice + Tick;
+        if (newPrice > LimitBidAsk) continue;
+
+        if (i == pos) {
+            qty -= UserContext.Ordine.RemainQuantity;
+            if (qty <= 0) continue;
+        }
+
+        cumulative += qty;
+        if (cumulative < MaxSizeAhead) continue;
+
+        effective.push(basePrice);
+        if (effective.length == 2) break;
+    }
+    return effective;
+}
+
+function GetEffectiveAskLevelsWithinLimit(pos)
+{
+    var cumulative = 0;
+    var effective = [];
+    var maxLevels = Book(ps).NumLevels;
+
+    for (var i = 0; i < maxLevels; i++)
+    {
+        var qty = Book(ps).Ask.Quantity(i);
+        if (qty <= 0) continue;
+
+        if (i == pos) {
+            qty -= UserContext.Ordine.RemainQuantity;
+            if (qty <= 0) continue;
+        }
+
+        var basePrice = Book(ps).Ask.Price(i);
+        if (basePrice == 0) continue;
+
+        var newPrice = basePrice - Tick;
+        if (newPrice < LimitBidAsk) continue;
+
+        cumulative += qty;
+        if (cumulative < MaxSizeAhead) continue;
+
+        effective.push(basePrice);
+        if (effective.length == 2) break;
+    }
+    return effective;
+}
+
+
+// =====================
+// CLIMB ONE LEVEL
+// =====================
+
+function GetClimbPriceBuy(pos)
+{
+    var eff = GetEffectiveBidLevelsWithinLimit(pos);
+    if (eff.length == 0) return null;
+
+    var bestAsk = Book(ps).Ask.Price(0);
+
+    for (var i = 0; i < eff.length; i++)
+    {
+        var basePrice = eff[i];
+        var newPrice  = basePrice + Tick;
+
+        if (i + 1 < eff.length && Math.abs(eff[i + 1] - newPrice) < 0.00001) newPrice += Tick;
+
+        if (bestAsk > 0 && newPrice >= bestAsk) continue;
+
+        return newPrice;
+    }
+    return null;
+}
+
+function GetClimbPriceSell(pos)
+{
+    var eff = GetEffectiveAskLevelsWithinLimit(pos);
+    if (eff.length == 0) return null;
+
+    var bestBid = Book(ps).Bid.Price(0);
+
+    for (var i = 0; i < eff.length; i++)
+    {
+        var basePrice = eff[i];
+        var newPrice  = basePrice - Tick;
+
+        if (i + 1 < eff.length && Math.abs(eff[i + 1] - newPrice) < 0.00001) newPrice -= Tick;
+
+        if (bestBid > 0 && newPrice <= bestBid) continue;
+
+        return newPrice;
+    }
+    return null;
+}
+
+
+// =====================
+// MODIFICA ORDINE (Con Log Numerati)
+// =====================
+
+function ModificaOrdine(newPrice)
+{
+    if (!IsOrderActive()) { Log("MOD BLOCCO 1: ordine NON attivo"); return; }
+    if (UserContext.MyOrderId != "" + nOrdine) { Log("MOD BLOCCO 2: MyOrderId != nOrdine"); return; }
+    if (SystemContext.Instrument.StockCode != stock.StockCode) { Log("MOD BLOCCO 3: strumento diverso"); return; }
+    if (UserContext.MySide != UserContext.Ordine.OperationType) { Log("MOD BLOCCO 4: lato non coincide"); return; }
+    
+    if (Math.abs(UserContext.RealPrice - UserContext.Ordine.PriceLimit) > 0.00001) { 
+        Log("MOD BLOCCO 5: prezzo reale non coincide con Ordine.PriceLimit"); 
+        return; 
+    }
+
+    var pos = GetPosition(UserContext.MySide, UserContext.RealPrice);
+    if (pos < 0) { 
+        Log("MOD BLOCCO 6: ordine non trovato nel book a " + UserContext.RealPrice); 
+        return; 
+    }
+
+    var sizeAhead = GetSizeAhead(UserContext.MySide, pos);
+    if (UserContext.ModReason != "Maintain" && sizeAhead < MaxSizeAhead) { 
+        Log("MOD BLOCCO 7: sizeAhead (" + sizeAhead + ") sotto soglia ma Reason=" + UserContext.ModReason); 
+        return; 
+    }
+
+    if (UserContext.MySide == "Buy" && newPrice > LimitBidAsk) { Log("MOD BLOCCO 8: BUY supera limite"); return; }
+    if (UserContext.MySide == "Sell" && newPrice < LimitBidAsk) { Log("MOD BLOCCO 9: SELL supera limite"); return; }
+
+    var bestAsk = Book(ps).Ask.Price(0);
+    var bestBid = Book(ps).Bid.Price(0);
+
+    if (UserContext.MySide == "Buy" && bestAsk > 0 && newPrice >= bestAsk) { Log("MOD BLOCCO 10: Crossing Ask"); return; }
+    if (UserContext.MySide == "Sell" && bestBid > 0 && newPrice <= bestBid) { Log("MOD BLOCCO 11: Crossing Bid"); return; }
+
+    Log("MODIFICO ordine " + nOrdine + " a prezzo " + newPrice + " (Motivo: " + UserContext.ModReason + ")");
+
+    OrderManager.Modify(""+nOrdine, newPrice);
+
+    UserContext.RequestedPrice = newPrice;
+    UserContext.Modifying = true;
+    UserContext.ModRetries += 1;
+    UserContext.ModifySecondCount = 0;
+}
+
+
+// =====================
+// STATO ORDINE ATTIVO
+// =====================
+
+function IsOrderActive()
+{
+    var st = UserContext.MyStatus;
+    return (st == "A" || st == "P");
+}
